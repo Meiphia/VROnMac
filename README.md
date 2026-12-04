@@ -10,13 +10,15 @@ What has been tested so far is VRChat, which works decently well on an M4 Pro 24
 
 Run Windows VRChat in VR on Apple Silicon, with Quest streaming, headset audio and microphone, Lighthouse full-body tracking, and Quest Pro face and eye tracking over OSC.
 
+0.5 adds an in-headset overlay: a wrist widget with batteries, network and freeze status, plus live Mac windows and displays you can point at, click and move around ([VR overlay](docs/vr-overlay.md)).
+
 VRonMac combines a native SwiftUI launcher, a Wine-side OpenXR runtime, a Metal bridge, and an OXRSys headset client. Windows compatibility uses Steam, NotProton, and Voile.
 
 **Experimental preview.** VRChat has been tested in home and public worlds with VR, full-body tracking, and face tracking. Intermittent freezes and crashes remain under investigation. The combined installer still needs testing on a clean Mac.
 
 ## Downloads
 
-Download **[0.2.15-preview.1 for Apple Silicon](https://github.com/Meiphia/VROnMac/releases/download/v0.2.15-preview.1/VRonMac-0.2.15-preview.1-macOS-arm64.zip)** from [GitHub Releases](https://github.com/Meiphia/VROnMac/releases/tag/v0.2.15-preview.1). The release includes a source archive and SHA-256 checksums. See [release status](docs/release-status.md) for known limitations and outstanding dependency checks.
+Download **[0.5.0 for Apple Silicon](https://github.com/Meiphia/VROnMac/releases/download/v0.5.0/VRonMac-0.5.0-macOS-arm64.zip)** from [GitHub Releases](https://github.com/Meiphia/VROnMac/releases/tag/v0.5.0). The release includes a source archive and SHA-256 checksums. See [release status](docs/release-status.md) for known limitations, the current Steam build requirement and outstanding dependency checks.
 
 ## Requirements
 

@@ -17,8 +17,8 @@ set(SOURCES
 
 if(APPLE)
   enable_language(OBJCXX)
-  list(APPEND SOURCES src/gfx_metal.mm)
-  set_source_files_properties(src/gfx_metal.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+  list(APPEND SOURCES src/gfx_metal.mm src/overlay.mm)
+  set_source_files_properties(src/gfx_metal.mm src/overlay.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 endif()
 
 add_executable(vrconmac-bridge ${SOURCES})
@@ -28,5 +28,7 @@ target_compile_options(vrconmac-bridge PRIVATE -Wall -Wno-missing-field-initiali
 find_package(Threads REQUIRED)
 target_link_libraries(vrconmac-bridge PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 if(APPLE)
-  target_link_libraries(vrconmac-bridge PRIVATE "-framework Metal" "-framework Foundation")
+  target_link_libraries(vrconmac-bridge PRIVATE "-framework Metal" "-framework Foundation"
+    "-framework CoreGraphics" "-framework CoreText" "-framework CoreVideo" "-framework CoreMedia"
+    "-framework ScreenCaptureKit" "-framework CoreWLAN" "-framework IOKit" "-framework ApplicationServices")
 endif()

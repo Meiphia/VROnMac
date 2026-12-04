@@ -5,8 +5,10 @@
 // guest actually rendered with (so the runtime / headset can reproject correctly).
 
 #include "backend.h"
+#include "overlay.h"
 #include "xr_gfx.h"
 
+#include <algorithm>
 #include <chrono>
 #include <climits>
 #include <cstdint>
@@ -100,6 +102,15 @@ public:
 		recW_ = std::max(64u, (uint32_t)std::lround(vcv[0].recommendedImageRectWidth * opt.renderScale)) & ~1u;
 		recH_ = std::max(64u, (uint32_t)std::lround(vcv[0].recommendedImageRectHeight * opt.renderScale)) & ~1u;
 		maxH_ = vcv[0].maxImageRectHeight;
+		// OXRSys foveated encoding only accepts eye images of exactly the stream's per-eye size
+		// (the runtime's recommended size at 100 % stream resolution; VideoEncoder logs it as
+		// "foveated path targetEye=WxH") and drops anything else. When it is on, the bridge composites
+		// every frame at that size.
+		fullW_ = vcv[0].recommendedImageRectWidth;
+		fullH_ = vcv[0].recommendedImageRectHeight;
+		needFullSize_ = OxrsysFoveatedEncodingActive();
+		if (needFullSize_)
+			printf("[bridge] OXRSys foveated encoding is on: frames are re-rendered at %ux%u per eye for the encoder\n", fullW_, fullH_);
 
 		if (!gfx_->Init(xr_, inst_, sys_, err)) {
 			fprintf(stderr, "[xr] %s\n", err.c_str());
@@ -182,17 +193,71 @@ public:
 			tick.shouldRender = fs.shouldRender;
 			FillViews(fs.predictedDisplayTime, tick);
 			FillHands(fs.predictedDisplayTime, tick);
+
+			// Newest guest frame
+			int64_t nowNs = MonotonicNs();
+			if (server.TakeLatestFrame(frameSerial_, frame_)) {
+				frameSerial_ = frame_->serial;
+				fpsFrames_++;
+			}
+			if (nowNs - fpsWindowNs_ >= 1'000'000'000LL) {
+				guestFps_ = fpsWindowNs_ ? fpsFrames_ * 1e9 / double(nowNs - fpsWindowNs_) : 0.0;
+				fpsFrames_ = 0;
+				fpsWindowNs_ = nowNs;
+			}
+			bool fresh = frame_ && server.GuestSessionRunning() && frame_->hdr.eyeCount == 2 &&
+			    (nowNs - frame_->receivedAtNs) < 2'000'000'000LL;
+
+			// Overlay: wrist widget / panels. It sees the raw controller state and hides what it uses.
+			if (opt_.overlay && EnsureOverlay()) {
+				OverlayFrameInput oi;
+				oi.timeSec = nowNs * 1e-9;
+				oi.headValid = tick.viewsValid != 0;
+				oi.head = FromWire(tick.headPose);
+				for (int h = 0; h < 2; h++) {
+					const VrcmHand& src = tick.hands[h];
+					OverlayHandInput& d = oi.hands[h];
+					d.active = src.active;
+					d.aimValid = src.aimValid;
+					d.gripValid = src.gripValid;
+					d.aim = FromWire(src.aim);
+					d.grip = FromWire(src.grip);
+					d.trigger = src.trigger;
+					d.squeeze = src.squeeze;
+					d.stickX = src.stickX;
+					d.stickY = src.stickY;
+					d.buttons = src.buttons;
+				}
+				oi.guestConnected = server.GuestConnected();
+				oi.guestRunning = server.GuestSessionRunning();
+				oi.guestFresh = fresh;
+				oi.guestName = server.GuestName();
+				oi.guestFps = fresh ? guestFps_ : 0.0;
+				if (oi.guestConnected && oi.guestRunning && frame_ && nowNs - frame_->receivedAtNs > 3'000'000'000LL)
+					oi.stalledSeconds = (nowNs - frame_->receivedAtNs) * 1e-9;
+				OverlayMask m = overlay_->Update(oi);
+				for (int h = 0; h < 2; h++) {
+					const OverlayHandMask& hm = m.hand[h];
+					VrcmHand& hand = tick.hands[h];
+					if (hm.trigger) {
+						hand.trigger = 0.f;
+						hand.buttons &= ~VRCM_BTN_TRIGGER_TOUCH;
+					}
+					if (hm.squeeze)
+						hand.squeeze = 0.f;
+					if (hm.stick) {
+						hand.stickX = hand.stickY = 0.f;
+						hand.buttons &= ~(VRCM_BTN_STICK_CLICK | VRCM_BTN_STICK_TOUCH);
+					}
+					if (hm.secondary)
+						hand.buttons &= ~(VRCM_BTN_SECONDARY_CLICK | VRCM_BTN_SECONDARY_TOUCH);
+				}
+			}
 			server.SendTick(tick);
 
 			VrcmHaptic hp;
 			while (server.PopHaptic(hp))
 				ApplyHaptic(hp);
-
-			// Newest guest frame
-			if (server.TakeLatestFrame(frameSerial_, frame_))
-				frameSerial_ = frame_->serial;
-			bool fresh = frame_ && server.GuestSessionRunning() && frame_->hdr.eyeCount == 2 &&
-			    (MonotonicNs() - frame_->receivedAtNs) < 2'000'000'000LL;
 
 			XrCompositionLayerProjectionView pv[2] = { { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW },
 				{ XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW } };
@@ -200,9 +265,28 @@ public:
 			const XrCompositionLayerBaseHeader* layers[1] = { reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer) };
 			uint32_t layerCount = 0;
 
-			// Without a guest, optionally show a local test pattern (checks the Metal/OXRSys path alone).
-			const GuestFrame* use = fresh ? frame_.get() : nullptr;
-			if (!use && opt_.testPattern && tick.viewsValid) {
+			// Overlay compositing: the bridge draws this frame itself at the current pose. Also forced when
+			// the encoder needs a fixed frame size the game isn't rendering at.
+			bool sizeMismatch = needFullSize_ && fresh &&
+			    (frame_->eyes[0].hdr.width != fullW_ || frame_->eyes[0].hdr.height != fullH_);
+			if (sizeMismatch && !overlay_ && !overlayFailed_)
+				EnsureOverlay();
+			bool composite = overlay_ && fs.shouldRender && tick.viewsValid && (overlay_->WantsComposite() || sizeMismatch);
+			if (composite && SubmitComposite(tick, fresh, pv)) {
+				layer.space = base_;
+				layer.viewCount = 2;
+				layer.views = pv;
+				layerCount = 1;
+				submitted++;
+				if (fresh && frame_->serial == compositeSerial_ && compositeUploaded_) {
+					uploaded++;
+					compositeUploaded_ = false;
+				}
+			}
+
+			// Without a guest, optionally show a local waiting screen (checks the Metal/OXRSys path alone).
+			const GuestFrame* use = composite ? nullptr : (fresh && !sizeMismatch) ? frame_.get() : nullptr;
+			if (!composite && !use && opt_.testPattern && tick.viewsValid) {
 				BuildTestPattern(tick);
 				use = pattern_.get();
 			}
@@ -527,11 +611,12 @@ private:
 		xr_.xrApplyHapticFeedback(session_, &hai, reinterpret_cast<XrHapticBaseHeader*>(&vib));
 	}
 
-	// Pattern: per-eye tint + 8x8 checkerboard + a cross at the image centre. Uploaded once; the
-	// pose follows the head every frame, so it should look world-locked... to your face (a HUD).
+	// Waiting screen used when the overlay is disabled: a dim, even dusk gradient with a small soft
+	// dot in the middle. Uploaded once; it follows the head (a HUD), so it carries no detail.
 	void BuildTestPattern(const VrcmTick& tick)
 	{
 		if (!pattern_) {
+			const uint32_t recW_ = needFullSize_ ? fullW_ : this->recW_, recH_ = needFullSize_ ? fullH_ : this->recH_;
 			pattern_ = std::make_shared<GuestFrame>();
 			pattern_->serial = UINT64_MAX - 1;
 			pattern_->hdr.eyeCount = 2;
@@ -542,19 +627,24 @@ private:
 				g.hdr.stride = recW_ * 4;
 				g.hdr.format = VRCM_PIXEL_RGBA8_SRGB;
 				g.pixels.resize((size_t)g.hdr.stride * recH_);
-				for (uint32_t y = 0; y < recH_; y++)
+				float cx = recW_ * (e == 0 ? 0.55f : 0.45f), cy = recH_ * 0.5f, rad = recW_ * 0.006f;
+				for (uint32_t y = 0; y < recH_; y++) {
+					float fy = (float)y / recH_;
+					float glow = std::max(0.f, 1.f - std::fabs(fy - 0.56f) * 1.6f);
+					glow = glow * glow;
+					uint8_t r = (uint8_t)(10 + 26 * glow), gch = (uint8_t)(10 + 20 * glow), b = (uint8_t)(20 + 40 * glow);
 					for (uint32_t x = 0; x < recW_; x++) {
 						uint8_t* p = &g.pixels[(size_t)y * g.hdr.stride + x * 4];
-						bool check = ((x * 8 / recW_) + (y * 8 / recH_)) & 1;
-						bool cross = (x > recW_ / 2 - 3 && x < recW_ / 2 + 3) || (y > recH_ / 2 - 3 && y < recH_ / 2 + 3);
-						uint8_t v = cross ? 255 : (check ? 200 : 60);
-						p[0] = e == 0 ? v : v / 3;
-						p[1] = v / 3;
-						p[2] = e == 1 ? v : v / 3;
+						float d = std::sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy));
+						float dot = std::clamp(1.5f - d / rad, 0.f, 1.f) * 0.7f;
+						p[0] = (uint8_t)(r + (190 - r) * dot);
+						p[1] = (uint8_t)(gch + (175 - gch) * dot);
+						p[2] = (uint8_t)(b + (235 - b) * dot);
 						p[3] = 255;
 					}
+				}
 			}
-			printf("[xr] showing test pattern (%ux%u per eye) until a guest connects\n", recW_, recH_);
+			printf("[xr] showing waiting screen (%ux%u per eye) until a guest connects\n", recW_, recH_);
 		}
 		for (int e = 0; e < 2; e++) {
 			pattern_->eyes[e].hdr.pose = tick.eyePose[e];
@@ -576,18 +666,8 @@ private:
 				xr_.xrDestroySwapchain(sc_[e]);
 				sc_[e] = XR_NULL_HANDLE;
 			}
-			if (!format_) {
-				uint32_t n = 0;
-				xr_.xrEnumerateSwapchainFormats(session_, 0, &n, nullptr);
-				std::vector<int64_t> fmts(n);
-				xr_.xrEnumerateSwapchainFormats(session_, n, &n, fmts.data());
-				format_ = gfx_->ChooseFormat(fmts, swapRB_);
-				if (!format_) {
-					fprintf(stderr, "[xr] runtime offers no usable 8-bit sRGB swapchain format\n");
-					return false;
-				}
-				printf("[xr] swapchain format %lld%s\n", (long long)format_, swapRB_ ? " (BGRA)" : "");
-			}
+			if (!EnsureFormat())
+				return false;
 			XrSwapchainCreateInfo ci{ XR_TYPE_SWAPCHAIN_CREATE_INFO };
 			ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT |
 			    XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
@@ -633,10 +713,172 @@ private:
 		return ok;
 	}
 
+	// ---- overlay ----
+	static bool OxrsysFoveatedEncodingActive()
+	{
+		const char* home = getenv("HOME");
+		if (!home)
+			return false;
+		FILE* f = fopen((std::string(home) + "/Library/Application Support/OXRSys/oxrsys-runtime.toml").c_str(), "r");
+		if (!f)
+			return false;
+		char line[512];
+		std::string preset = "off";
+		double scale = 1.0;
+		while (fgets(line, sizeof(line), f)) {
+			char val[128];
+			double d;
+			if (sscanf(line, " foveated_encoding_preset = \"%127[^\"]\"", val) == 1)
+				preset = val;
+			else if (sscanf(line, " resolution_scale = %lf", &d) == 1)
+				scale = d;
+		}
+		fclose(f);
+		return preset != "off" && scale >= 0.999;
+	}
+
+	bool EnsureFormat()
+	{
+		if (format_)
+			return true;
+		uint32_t n = 0;
+		xr_.xrEnumerateSwapchainFormats(session_, 0, &n, nullptr);
+		std::vector<int64_t> fmts(n);
+		xr_.xrEnumerateSwapchainFormats(session_, n, &n, fmts.data());
+		format_ = gfx_->ChooseFormat(fmts, swapRB_);
+		if (!format_) {
+			fprintf(stderr, "[xr] runtime offers no usable 8-bit sRGB swapchain format\n");
+			return false;
+		}
+		printf("[xr] swapchain format %lld%s\n", (long long)format_, swapRB_ ? " (BGRA)" : "");
+		return true;
+	}
+
+	bool EnsureOverlay()
+	{
+		if (overlay_)
+			return true;
+		if (overlayFailed_ || !session_ || !EnsureFormat())
+			return false;
+		overlay_ = OverlaySystem::Create(gfx_->Device(), gfx_->Queue(), format_);
+		if (!overlay_) {
+			overlayFailed_ = true;
+			fprintf(stderr, "[overlay] disabled: initialisation failed\n");
+			return false;
+		}
+		return true;
+	}
+
+	bool EnsureCompositeSwapchains(uint32_t w, uint32_t h)
+	{
+		for (int e = 0; e < 2; e++) {
+			if (csc_[e] && cscW_ == w && cscH_ == h)
+				continue;
+			if (csc_[e]) {
+				gfx_->ReleaseImages(2 + e);
+				xr_.xrDestroySwapchain(csc_[e]);
+				csc_[e] = XR_NULL_HANDLE;
+			}
+			XrSwapchainCreateInfo ci{ XR_TYPE_SWAPCHAIN_CREATE_INFO };
+			ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+			ci.format = format_;
+			ci.sampleCount = 1;
+			ci.width = w;
+			ci.height = h;
+			ci.faceCount = 1;
+			ci.arraySize = 1;
+			ci.mipCount = 1;
+			XrResult r = xr_.xrCreateSwapchain(session_, &ci, &csc_[e]);
+			if (XR_FAILED(r)) {
+				fprintf(stderr, "[overlay] xrCreateSwapchain %ux%u: %s\n", w, h, xr_.ResultString(inst_, r).c_str());
+				csc_[e] = XR_NULL_HANDLE;
+				return false;
+			}
+			std::string err;
+			if (!gfx_->BindImages(xr_, csc_[e], 2 + e, err)) {
+				fprintf(stderr, "[overlay] %s\n", err.c_str());
+				return false;
+			}
+		}
+		if (cscW_ != w || cscH_ != h)
+			printf("[overlay] composite swapchains %ux%u\n", w, h);
+		cscW_ = w;
+		cscH_ = h;
+		return true;
+	}
+
+	bool SubmitComposite(const VrcmTick& tick, bool fresh, XrCompositionLayerProjectionView pv[2])
+	{
+		if (fresh && frame_->serial != compositeSerial_) {
+			bool ok = true;
+			for (int e = 0; e < 2 && ok; e++) {
+				const GuestEye& g = frame_->eyes[e];
+				const VrcmFov& f = g.hdr.fov;
+				ok = overlay_->UploadGuest(e, g.pixels.data(), g.hdr.width, g.hdr.height, g.hdr.stride, FromWire(g.hdr.pose),
+				    XrFovf{ f.angleLeft, f.angleRight, f.angleUp, f.angleDown });
+			}
+			if (!ok)
+				return false;
+			compositeSerial_ = frame_->serial;
+			compositeUploaded_ = true;
+		}
+		uint32_t w = needFullSize_ ? fullW_ : fresh ? frame_->eyes[0].hdr.width : (cscW_ ? cscW_ : recW_);
+		uint32_t h = needFullSize_ ? fullH_ : fresh ? frame_->eyes[0].hdr.height : (cscH_ ? cscH_ : recH_);
+		if (!EnsureFormat() || !EnsureCompositeSwapchains(w, h))
+			return false;
+
+		uint32_t idx[2] = {};
+		bool acquired[2] = {};
+		bool ok = true;
+		for (int e = 0; e < 2 && ok; e++) {
+			XrSwapchainImageAcquireInfo ai{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+			if (XR_FAILED(xr_.xrAcquireSwapchainImage(csc_[e], &ai, &idx[e]))) {
+				ok = false;
+				break;
+			}
+			acquired[e] = true;
+			XrSwapchainImageWaitInfo wi{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+			wi.timeout = 100'000'000;
+			ok = xr_.xrWaitSwapchainImage(csc_[e], &wi) == XR_SUCCESS;
+		}
+		OverlayEyeView views[2];
+		if (ok) {
+			void* targets[2] = { gfx_->Texture(2, idx[0]), gfx_->Texture(3, idx[1]) };
+			for (int e = 0; e < 2; e++) {
+				views[e].pose = FromWire(tick.eyePose[e]);
+				views[e].fov = { tick.eyeFov[e].angleLeft, tick.eyeFov[e].angleRight, tick.eyeFov[e].angleUp, tick.eyeFov[e].angleDown };
+			}
+			ok = targets[0] && targets[1] && overlay_->RenderEyes(targets, views, fresh);
+		}
+		for (int e = 0; e < 2; e++)
+			if (acquired[e]) {
+				XrSwapchainImageReleaseInfo ri{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+				xr_.xrReleaseSwapchainImage(csc_[e], &ri);
+			}
+		if (!ok)
+			return false;
+		for (int e = 0; e < 2; e++) {
+			pv[e].pose = views[e].pose;
+			pv[e].fov = views[e].fov;
+			pv[e].subImage.swapchain = csc_[e];
+			pv[e].subImage.imageRect = { { 0, 0 }, { (int32_t)w, (int32_t)h } };
+			pv[e].subImage.imageArrayIndex = 0;
+		}
+		uploadedSerial_ = 0; // the direct path re-uploads when we switch back to it
+		return true;
+	}
+
 	void Shutdown()
 	{
 		if (!inst_)
 			return;
+		overlay_.reset();
+		for (int e = 0; e < 2; e++)
+			if (csc_[e]) {
+				gfx_->ReleaseImages(2 + e);
+				xr_.xrDestroySwapchain(csc_[e]);
+				csc_[e] = XR_NULL_HANDLE;
+			}
 		for (int e = 0; e < 2; e++)
 			if (sc_[e]) {
 				gfx_->ReleaseImages(e);
@@ -682,6 +924,18 @@ private:
 
 	std::shared_ptr<GuestFrame> frame_;
 	uint64_t frameSerial_ = 0, uploadedSerial_ = 0;
+
+	std::unique_ptr<OverlaySystem> overlay_;
+	bool overlayFailed_ = false;
+	XrSwapchain csc_[2] = {};
+	uint32_t cscW_ = 0, cscH_ = 0;
+	uint64_t compositeSerial_ = 0;
+	bool compositeUploaded_ = false;
+	int64_t fpsWindowNs_ = 0;
+	uint64_t fpsFrames_ = 0;
+	double guestFps_ = 0;
+	uint32_t fullW_ = 0, fullH_ = 0;
+	bool needFullSize_ = false;
 };
 
 } // namespace
@@ -691,4 +945,5 @@ std::unique_ptr<Backend> CreateOpenXRBackend() { return std::make_unique<OpenXRB
 #ifndef __APPLE__
 // Non-Apple builds (CI / testing on Linux) have no Metal glue.
 std::unique_ptr<XrGfx> CreateMetalGfx() { return nullptr; }
+std::unique_ptr<OverlaySystem> OverlaySystem::Create(void*, void*, int64_t) { return nullptr; }
 #endif

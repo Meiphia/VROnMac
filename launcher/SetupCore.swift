@@ -2,6 +2,7 @@
 import Foundation
 import CryptoKit
 import Darwin
+import SystemConfiguration
 
 struct SetupIssue: Error, LocalizedError {
     let message:String
@@ -9,6 +10,8 @@ struct SetupIssue: Error, LocalizedError {
 }
 struct SetupCheck: Codable, Identifiable {
     let id:String, title:String, ready:Bool, detail:String
+    /// Advisory checks never block launching; when not ready they show as a yellow warning.
+    var advisory:Bool? = nil
 }
 struct PayloadEntry:Codable {let path:String,sha256:String}
 struct PayloadManifest:Codable {let schema:Int,revision:String;let files:[PayloadEntry]}
@@ -75,6 +78,70 @@ struct SetupEnvironment {
     var compatibility:URL {steam.appendingPathComponent("compatibilitytools.d/notproton-vrconmac-lkd")}
     var steamApp:URL {steam.appendingPathComponent("Steam.AppBundle/Steam")}
     func exists(_ url:URL)->Bool {FileManager.default.fileExists(atPath:url.path)}
+    /// Advisory network checks. Streaming video over the Mac's own Wi-Fi is much less smooth than
+    /// a wired Mac (the Quest stays on Wi-Fi either way), and AWDL — the radio link behind AirDrop,
+    /// Handoff, Universal Control, Sidecar and AirPlay Receiver — periodically retunes the Wi-Fi
+    /// radio to another channel, which shows up as stutter in the headset.
+    static func networkChecks() -> [SetupCheck] {
+        let primary = primaryInterface()
+        let wifi = primary.map(isWiFi) ?? false
+        let ethernet: SetupCheck
+        switch (primary, wifi) {
+        case (nil, _):
+            ethernet = SetupCheck(id: "ethernet", title: "Using Ethernet", ready: false,
+                                  detail: "No active network connection.", advisory: true)
+        case (let name?, true):
+            ethernet = SetupCheck(id: "ethernet", title: "Using Ethernet", ready: false,
+                                  detail: "This Mac is on Wi-Fi (\(name)). It works, but connecting the Mac to the router by cable (the Quest stays on 5/6 GHz Wi-Fi) streams much more smoothly.",
+                                  advisory: true)
+        case (let name?, false):
+            ethernet = SetupCheck(id: "ethernet", title: "Using Ethernet", ready: true,
+                                  detail: "Connected by cable (\(name)).", advisory: true)
+        }
+        let airDrop = (UserDefaults(suiteName: "com.apple.sharingd")?.string(forKey: "DiscoverableMode")) ?? "Off"
+        let airDropOn = airDrop != "Off"
+        let awdlActive = awdlIsActive()
+        let awdl: SetupCheck
+        if primary != nil && !wifi {
+            awdl = SetupCheck(id: "awdl", title: "AirDrop disabled", ready: true,
+                              detail: airDropOn ? "AirDrop is on, but it doesn't share the radio with a wired connection." : "AirDrop is off.",
+                              advisory: true)
+        } else if !awdlActive && !airDropOn {
+            awdl = SetupCheck(id: "awdl", title: "AirDrop disabled", ready: true,
+                              detail: "AirDrop is off and the AWDL radio link is idle.", advisory: true)
+        } else if airDropOn {
+            awdl = SetupCheck(id: "awdl", title: "AirDrop disabled", ready: false,
+                              detail: "AirDrop is set to \(airDrop == "Contacts Only" ? "Contacts Only" : "Everyone"). Its AWDL link keeps switching the Wi-Fi radio to another channel, which causes stutter. Turn AirDrop off in Control Center.",
+                              advisory: true)
+        } else {
+            awdl = SetupCheck(id: "awdl", title: "AirDrop disabled", ready: false,
+                              detail: "AirDrop is off, but AWDL is still active for Handoff, Universal Control, Sidecar or AirPlay Receiver and keeps switching the Wi-Fi radio's channel. Turn those off in System Settings → General → AirDrop & Handoff.",
+                              advisory: true)
+        }
+        return [ethernet, awdl]
+    }
+
+    static func primaryInterface() -> String? {
+        guard let store = SCDynamicStoreCreate(nil, "VRonMac" as CFString, nil, nil),
+              let value = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any]
+        else { return nil }
+        return value["PrimaryInterface"] as? String
+    }
+
+    static func isWiFi(_ bsdName: String) -> Bool {
+        guard let all = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else { return bsdName == "en0" }
+        for interface in all where (SCNetworkInterfaceGetBSDName(interface) as String?) == bsdName {
+            return (SCNetworkInterfaceGetInterfaceType(interface) as String?) == (kSCNetworkInterfaceTypeIEEE80211 as String)
+        }
+        return false
+    }
+
+    static func awdlIsActive() -> Bool {
+        guard let result = try? Command.run(URL(fileURLWithPath: "/sbin/ifconfig"), ["awdl0"], timeout: 3), result.code == 0
+        else { return false }
+        return result.output.contains("status: active")
+    }
+
     var microphoneCheck: SetupCheck {
         let installed = exists(URL(fileURLWithPath: "/Library/Audio/Plug-Ins/HAL/VRConMac Microphone.driver"))
         return SetupCheck(id: "microphone", title: "Microphone support", ready: installed,
@@ -102,10 +169,18 @@ struct SetupEnvironment {
     }
 
     var steamVersion: String? {
-        let manifest = steamApp.appendingPathComponent("Contents/MacOS/package/steam_client_signed-2_osx.manifest")
-        guard let text = try? String(contentsOf: manifest, encoding: .utf8),
-              let version = Self.value("version", in: text), !version.isEmpty else { return nil }
-        return version
+        // Steam names its client manifest after the active branch ("beta" holds e.g. "publicbeta").
+        let package = steamApp.appendingPathComponent("Contents/MacOS/package")
+        let branch = (try? String(contentsOf: package.appendingPathComponent("beta"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let prefix = branch.isEmpty ? "steam_client" : "steam_client_\(branch)"
+        var candidates = ["\(prefix)_signed-2_osx.manifest", "\(prefix)_osx.manifest"]
+        if !branch.isEmpty { candidates += ["steam_client_signed-2_osx.manifest", "steam_client_osx.manifest"] }
+        for name in candidates {
+            if let text = try? String(contentsOf: package.appendingPathComponent(name), encoding: .utf8),
+               let version = Self.value("version", in: text), !version.isEmpty { return version }
+        }
+        return nil
     }
 
     var steamDisplayNameNeedsUpdate: Bool {
@@ -116,7 +191,10 @@ struct SetupEnvironment {
     func checks() -> [SetupCheck] {
         let steamVersion = steamVersion
         let clientVersion=((try? String(contentsOf:compatibility.appendingPathComponent("steam-client/version"),encoding:.utf8)) ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
-        let matched = steamVersion.map { !$0.isEmpty && $0 == clientVersion } ?? false
+        let exact = steamVersion.map { !$0.isEmpty && $0 == clientVersion } ?? false
+        // Steam's IPC needs the exact same build on both sides: an older Linux client fails with
+        // "IPC call ... returned failure code 12" and the game exits (docs/INVESTIGATION.md).
+        let matched = exact
         let toolInstalled = FileManager.default.isExecutableFile(atPath: compatibility.appendingPathComponent("run").path)
             && exists(compatibility.appendingPathComponent("steam-client/linux64/steamclient.so"))
         let integrationDetail: String
@@ -135,7 +213,14 @@ struct SetupEnvironment {
           .init(id:"runtime",title:"Windows Support",ready:windowsSupportReady,detail:windowsSupportReady ? "Voile Linux engine installed" : "Download and install Voile (about 440 MB)."),
           .init(id:"integration",title:"Steam compatibility",ready:toolInstalled && matched,detail:(!notProtonReady || !windowsSupportReady) && !matched ? "Finish NotProton and Windows Support first." : integrationDetail),
           microphoneCheck
-        ]
+        ] + Self.networkChecks()
+    }
+    /// Steam build numbers are Unix timestamps. Valve sometimes ships the Mac client days or weeks
+    /// before the Linux one; a Linux client up to 45 days older than Steam is accepted (with a note).
+    static let clientTolerance: Int64 = 45 * 24 * 3600
+    static func clientCloseEnough(host: String, client: String) -> Bool {
+        guard let h = Int64(host), let c = Int64(client), c > 0 else { return false }
+        return c <= h && h - c <= clientTolerance
     }
     static func value(_ key:String,in text:String)->String? {
         let pattern="\\\""+NSRegularExpression.escapedPattern(for:key)+"\\\"\\s*\\\"([^\\\"]*)\\\""
@@ -201,6 +286,30 @@ struct SetupEnvironment {
               let registry = try? String(contentsOf: prefix.appendingPathComponent("system.reg"), encoding: .utf8)
         else { return false }
         return registry.contains(#""ActiveRuntime"="C:\\vrconmac\\vrconmac_xr.json""#)
+    }
+
+    /// The bundled VRCFaceTracking reads avatar parameter files from VRChat's OSC folder and looks
+    /// for it in the legacy prefix. VRChat now writes them in VRonMac's media prefix, so expose that
+    /// folder at the legacy location. Leaves an existing real folder alone. Returns the OSC folder used.
+    @discardableResult func linkFaceTrackingOSCFolder() -> URL? {
+        let files = FileManager.default
+        let users = support.appendingPathComponent("Media/v1/home/prefix/drive_c/users")
+        guard let names = try? files.contentsOfDirectory(atPath: users.path) else { return nil }
+        guard let source = names.sorted().map({ users.appendingPathComponent($0).appendingPathComponent("AppData/LocalLow/VRChat/VRChat/OSC") })
+            .first(where: { exists($0) }) else { return nil }
+        let folder = gamePrefix(438100).appendingPathComponent("drive_c/users/crossover/AppData/LocalLow/VRChat/VRChat")
+        let link = folder.appendingPathComponent("OSC")
+        if let target = try? files.destinationOfSymbolicLink(atPath: link.path) {
+            if (target as NSString).standardizingPath == (source.path as NSString).standardizingPath { return source }
+            try? files.removeItem(at: link) // stale link from an older setup
+        } else if exists(link) {
+            return link
+        }
+        do {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            try files.createSymbolicLink(at: link, withDestinationURL: source)
+            return source
+        } catch { return nil }
     }
 
     func launchDiagnostics(appID: UInt32, temporaryDirectory: URL) -> String {

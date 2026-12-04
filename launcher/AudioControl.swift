@@ -107,6 +107,7 @@ func findMicrophone() -> AudioDeviceID? {
     var pending=[Int16]()
     let captureQueue=DispatchQueue(label:"net.vrconmac.capture",qos:.userInteractive)
     var timer:Timer?
+    var engineObserver:NSObjectProtocol?
     func start() async {
         guard !running && !starting else{return}
         starting=true;defer{starting=false}
@@ -151,12 +152,45 @@ func findMicrophone() -> AudioDeviceID? {
             var old=AudioDeviceID(0),size=UInt32(MemoryLayout<AudioDeviceID>.size)
             if AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject),&address,0,nil,&size,&old)==noErr {previousInput=old}
             guard AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject),&address,0,nil,size,&selected)==noErr else{e.stop();throw NSError(domain:"Selecting default microphone",code:1)}
-            engine=e;source=node;microphoneID=device;link.requestMicrophone();message="Headset microphone is now the Mac input. Start your Steam game after enabling it."
+            engine=e;source=node;microphoneID=device;link.requestMicrophone()
+            // macOS moves an AVAudioEngine to the new default output when devices change (e.g. AirPods
+            // connecting). The mic engine must stay on the virtual microphone, or the headset mic plays
+            // in the user's ears and the game hears nothing.
+            if let old=engineObserver{NotificationCenter.default.removeObserver(old)}
+            engineObserver=NotificationCenter.default.addObserver(forName:.AVAudioEngineConfigurationChange,object:e,queue:.main){[weak self] _ in
+                Task{@MainActor in self?.repinMicrophone()}
+            }
+            message="Headset microphone is now the Mac input. Start your Steam game after enabling it."
         } catch{message="Microphone could not start: \(error.localizedDescription)"}
     }
+    /// Puts the microphone engine back on the virtual microphone after a device change and restarts it.
+    func repinMicrophone(){
+        guard let e=engine,let device=microphoneID,let unit=e.outputNode.audioUnit else{return}
+        e.stop()
+        var selected=device
+        let status=AudioUnitSetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&selected,UInt32(MemoryLayout<AudioDeviceID>.size))
+        do{try e.start()}catch{message="Microphone stopped after an audio device change: \(error.localizedDescription). Use Start Audio again.";return}
+        var actual=AudioDeviceID(0),size=UInt32(MemoryLayout<AudioDeviceID>.size)
+        AudioUnitGetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&actual,&size)
+        AudioDiagnostic.once("repin-\(Date().timeIntervalSince1970)", "Audio device change: microphone engine re-pinned to \(device), actual=\(actual), status=\(status)")
+        // Keep the virtual microphone as the Mac input too: connecting headphones can switch it.
+        var address=AudioObjectPropertyAddress(mSelector:kAudioHardwarePropertyDefaultInputDevice,mScope:kAudioObjectPropertyScopeGlobal,mElement:kAudioObjectPropertyElementMain)
+        var current=AudioDeviceID(0),currentSize=UInt32(MemoryLayout<AudioDeviceID>.size)
+        if AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject),&address,0,nil,&currentSize,&current)==noErr && current != device {
+            var ours=device
+            _ = AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject),&address,0,nil,UInt32(MemoryLayout<AudioDeviceID>.size),&ours)
+        }
+    }
+
     func stop() async {
         timer?.invalidate();timer=nil
-        if let stream {try? await stream.stopCapture()};stream=nil;link.stop();engine?.stop();engine=nil;source=nil
+        if let old=engineObserver{NotificationCenter.default.removeObserver(old);engineObserver=nil}
+        // Never wait on ScreenCaptureKit here: stopCapture can hang (e.g. after the game froze), which
+        // left `running` set forever so the next session skipped starting audio. Reset state first and
+        // let the old stream stop in the background.
+        running=false
+        if let old=stream {stream=nil;Task.detached{try? await old.stopCapture()}}
+        link.stop();engine?.stop();engine=nil;source=nil
         if var previous=previousInput,let ours=microphoneID {var address=AudioObjectPropertyAddress(mSelector:kAudioHardwarePropertyDefaultInputDevice,mScope:kAudioObjectPropertyScopeGlobal,mElement:kAudioObjectPropertyElementMain);var current=AudioDeviceID(0),size=UInt32(MemoryLayout<AudioDeviceID>.size);if AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject),&address,0,nil,&size,&current)==noErr && current==ours {_ = AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject),&address,0,nil,size,&previous)}}
         previousInput=nil;microphoneID=nil;running=false;counts="";message="Stopped. Previous Mac microphone restored."
     }

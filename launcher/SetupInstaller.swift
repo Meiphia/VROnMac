@@ -56,9 +56,13 @@ struct SetupInstaller {
                 let manifest = staging.appendingPathComponent("manifest")
                 try download(base.appendingPathComponent("steam_client_ubuntu12"), to: manifest, maxBytes: 2_000_000)
                 let text = try String(contentsOf: manifest, encoding: .utf8)
-                guard SetupEnvironment.value("version", in: text) == hostVersion else {
-                    throw SetupIssue(message: "Valve’s stable Linux client does not match your Steam build yet. Use stable Steam and try again once both builds match.")
+                let linuxVersion = SetupEnvironment.value("version", in: text) ?? ""
+                guard linuxVersion == hostVersion else {
+                    throw SetupIssue(message: "Valve’s stable Linux client (\(linuxVersion)) does not match your Steam build (\(hostVersion)). Steam needs both builds to match; try again once Valve publishes the matching Linux client.")
                 }
+                if linuxVersion == installedVersion && environment.exists(installedClient.appendingPathComponent("linux64/steamclient.so")) {
+                    try files.copyItem(at: installedClient, to: client)
+                } else {
                 let package = try Self.sdkPackage(in: text)
                 let archive = staging.appendingPathComponent("sdk.zip")
                 try download(base.appendingPathComponent(package.name), to: archive, maxBytes: 300_000_000)
@@ -70,7 +74,8 @@ struct SetupInstaller {
                     let source = environment.runtime.deletingLastPathComponent().appendingPathComponent("steam/" + name)
                     try files.copyItem(at: source, to: client.appendingPathComponent(name))
                 }
-                try (hostVersion + "\n").write(to: client.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+                try (linuxVersion + "\n").write(to: client.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+                }
             }
             try (runner.deletingLastPathComponent().lastPathComponent + "\n")
                 .write(to: tool.appendingPathComponent("helper-tool"), atomically: true, encoding: .utf8)

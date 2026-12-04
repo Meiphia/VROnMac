@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
 
 #include <chrono>
 #include <cstdio>
@@ -116,12 +117,28 @@ static bool WriteAll(int fd, const void* src, size_t n)
 	return true;
 }
 
-bool BridgeServer::SendMsg(uint16_t type, const void* p, uint32_t size)
+bool BridgeServer::SendMsg(uint16_t type, const void* p, uint32_t size, bool droppable)
 {
 	std::lock_guard<std::mutex> l(sendMutex_);
 	int fd = clientFd_.load();
 	if (fd < 0)
 		return false;
+	if (droppable) {
+		// A frozen game stops reading its socket. Once the send buffer is full a blocking write
+		// would stall the bridge's frame loop, and with it the headset view and the overlay.
+		// TICKs are latest-wins, so skip them until the guest drains the buffer again. (A writable
+		// socket has at least SO_SNDLOWAT = 2 KiB free, more than one TICK, so this can't block.)
+		pollfd pfd{ fd, POLLOUT, 0 };
+		if (poll(&pfd, 1, 0) != 1 || !(pfd.revents & POLLOUT)) {
+			if (droppedTicks_++ == 0)
+				printf("[bridge] game isn't reading its connection; skipping TICKs so the headset view keeps running\n");
+			return false;
+		}
+		if (droppedTicks_) {
+			printf("[bridge] game is reading again after %llu skipped TICKs\n", (unsigned long long)droppedTicks_);
+			droppedTicks_ = 0;
+		}
+	}
 	VrcmMsgHeader h{ VRCM_MAGIC, type, 0, size };
 	return WriteAll(fd, &h, sizeof(h)) && (size == 0 || WriteAll(fd, p, size));
 }
@@ -154,7 +171,7 @@ void BridgeServer::SendTick(const VrcmTick& t)
         sendto(headFeedFd_,&head,sizeof(head),0,reinterpret_cast<sockaddr*>(&address),sizeof(address));
     }
 	if (connected_)
-		SendMsg(VRCM_MSG_TICK, &t, sizeof(t));
+		SendMsg(VRCM_MSG_TICK, &t, sizeof(t), true);
 }
 
 void BridgeServer::AcceptLoop()

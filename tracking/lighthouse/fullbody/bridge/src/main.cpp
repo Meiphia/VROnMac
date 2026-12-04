@@ -25,7 +25,8 @@ static void Usage()
 	       "                          0.5-0.7 is a good start - frames are copied through the CPU)\n"
 	       "  --floor-height M        eye height to fake a floor when the runtime has no STAGE (1.6)\n"
 	       "  --dump-dir DIR          mock: save received eye images as PPM files\n"
-	       "  --test-pattern          openxr: show a test pattern while no game is connected\n"
+	       "  --test-pattern          openxr: show a waiting screen while no game is connected\n"
+	       "  --no-overlay            openxr: disable the wrist widget and window panels\n"
 	       "  --verbose\n",
 	    VRCM_DEFAULT_PORT);
 }
@@ -44,8 +45,11 @@ int main(int argc, char** argv)
 		else if (arg("--dump-every")) opt.dumpEverySec = (float)atof(argv[++i]);
 		else if (!strcmp(argv[i], "--verbose")) opt.verbose = true;
 		else if (!strcmp(argv[i], "--test-pattern")) opt.testPattern = true;
+		else if (!strcmp(argv[i], "--no-overlay")) opt.overlay = false;
 		else { Usage(); return strcmp(argv[i], "--help") == 0 ? 0 : 2; }
 	}
+	if (const char* o = getenv("VRONMAC_OVERLAY"); o && o[0] == '0')
+		opt.overlay = false;
 	if (opt.renderScale <= 0.05f || opt.renderScale > 2.f) {
 		fprintf(stderr, "--render-scale out of range\n");
 		return 2;
