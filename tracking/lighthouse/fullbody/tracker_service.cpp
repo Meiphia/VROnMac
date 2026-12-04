@@ -48,7 +48,7 @@ static VrcmPose toWire(const Pose& p) {
             {float(p.translation().x()),float(p.translation().y()),float(p.translation().z())}};
 }
 static void logMessage(SurviveSimpleContext*,SurviveLogLevel,const char *message) {fprintf(stderr,"%s\n",message);}
-struct Device {Pose pose=Pose::Identity();int64_t received=0,optical=0,lastGuardLog=0;bool poseTrusted=false;unsigned rejected=0;PoseHistory history;vrcm_tracking::PoseGuard guard;};
+struct Device {Pose pose=Pose::Identity();int64_t received=0,optical=0,lastGuardLog=0;bool poseTrusted=false;unsigned rejected=0;int charge=-1;bool charging=false;int subtype=0;Pose statusPose=Pose::Identity();bool statusPoseSet=false;int64_t movedAt=0;PoseHistory history;vrcm_tracking::PoseGuard guard;};
 
 // Discover receiver-backed trackers without opening a pose socket or starting calibration.
 static int discoverTrackers(const char* config) {
@@ -165,8 +165,12 @@ int main(int argc,char** argv) {
                 continue;
             }
             int64_t sampleTime=nowNs()-int64_t(age*1e9),opticalTime=0;
+            int charge=-1;bool charging=false;int subtype=0;
             survive_simple_lock(context);
             if(auto* object=survive_simple_get_survive_object(e->object)) {
+                subtype=object->object_subtype;
+                // libsurvive leaves charge at 0 until the first battery report arrives
+                if(object->charge>0 || object->charging) {charge=object->charge;charging=object->charging;}
                 if(object->activations.last_light) {
                     double light=SurviveSensorActivations_runtime(&object->activations,object->activations.last_light)*1e-6;
                     double lightAge=epoch-light;
@@ -177,6 +181,8 @@ int main(int argc,char** argv) {
             try {
                 Pose p=fromSurvive(e->pose);
                 auto &d=devices[serial];
+                if(charge>=0) {d.charge=charge;d.charging=charging;}
+                if(subtype) d.subtype=subtype;
                 if(manual || serial!=headSerial) {
                     if(!opticalTime) {d.poseTrusted=false;continue;}
                     auto outcome=d.guard.Observe(sampleTime,p);
@@ -238,8 +244,15 @@ int main(int argc,char** argv) {
                 puts("Calibration accepted; checking the body trackers before declaring ready.");
             } catch(const std::runtime_error& error) {
                 lastError=error.what();
+                if(manual) {
+                    // The fit is shared with head-mounted alignment; say what it means for a handheld pair.
+                    auto swap=[&](const std::string& from,const std::string& to){auto at=lastError.find(from);if(at!=std::string::npos) lastError.replace(at,from.size(),to);};
+                    swap("Head poses disagree","The tracker and the chosen Quest controller don't move together");
+                    swap("; check tracking stability and timing","; check that you hold the controller selected in Trackers and the selected tracker, strapped tightly together");
+                    swap("Not enough head rotation: turn left/right and nod by about 30 degrees","Not enough rotation: twist and tilt the controller and tracker together by about 30 degrees in several directions");
+                }
                 printf("CALIBRATION REJECTED (%u/3): %s\n",attempts,lastError.c_str());
-                if(attempts>=3) puts("CALIBRATION PAUSED: inspect the reason; press R then Return in the status window to retry.");
+                if(attempts>=3) puts("CALIBRATION PAUSED: inspect the reason, then press Calibrate in the Session tab to retry.");
                 if(reference.size()>100) reference.erase(reference.begin(),reference.end()-100);
             }
         }
@@ -311,6 +324,31 @@ int main(int argc,char** argv) {
                 for (const auto& entry : devices) {
                     if (!first) status << ",";
                     status << std::quoted(entry.first);
+                    first = false;
+                }
+                // Per-tracker details for the launcher and the VR wrist widget: model, battery, and
+                // whether it moved in the last ~1.5 s (shake a tracker to find out which one it is).
+                status << "],\"trackers\":[";
+                first = true;
+                for (auto& entry : devices) {
+                    auto& d = entry.second;
+                    if (d.statusPoseSet) {
+                        double moved = (d.pose.translation() - d.statusPose.translation()).norm();
+                        double turned = Eigen::AngleAxisd(d.statusPose.linear().transpose() * d.pose.linear()).angle();
+                        if (moved > 0.03 || turned > 0.15) d.movedAt = now;
+                    }
+                    d.statusPose = d.pose;
+                    d.statusPoseSet = true;
+                    const char* model = d.subtype == SURVIVE_OBJECT_SUBTYPE_TRACKER ? "2.0"
+                        : d.subtype == SURVIVE_OBJECT_SUBTYPE_TRACKER_GEN2 ? "3.0" : "";
+                    bool fresh = d.poseTrusted && d.optical && now - d.optical < 150000000 && now - d.received < 150000000;
+                    if (!first) status << ",";
+                    status << "{\"serial\":" << std::quoted(entry.first) << ",\"battery\":" << d.charge
+                           << ",\"charging\":" << (d.charging ? "true" : "false")
+                           << ",\"tracked\":" << (fresh ? "true" : "false")
+                           << ",\"reference\":" << (entry.first == headSerial ? "true" : "false")
+                           << ",\"model\":\"" << model << "\""
+                           << ",\"moving\":" << (d.movedAt && now - d.movedAt < 1500000000 ? "true" : "false") << "}";
                     first = false;
                 }
                 status << "]}\n";

@@ -13,7 +13,8 @@ struct BridgeOptions {
 	float floorHeight = 1.6f;        // used when the runtime has no STAGE space
 	std::string dumpDir;             // mock: write received eye images here as PPM
 	float dumpEverySec = 5.0f;
-	bool testPattern = false;        // openxr: show a pattern when no guest frames arrive
+	bool testPattern = false;        // openxr: show a waiting screen when no guest frames arrive
+	bool overlay = true;             // openxr: wrist widget + desktop/window panels (overlay.mm)
 	bool verbose = false;
 };
 

@@ -11,6 +11,16 @@ struct TrackerStatus: Decodable {
     var bodyTarget: Int?
     var lastError: String
     var discoveredSerials: [String]?
+    var trackers: [TrackerEntry]?
+}
+
+struct TrackerEntry: Decodable, Equatable {
+    var serial: String
+    var battery: Int?
+    var tracked: Bool?
+    var reference: Bool?
+    var model: String?
+    var moving: Bool?
 }
 
 struct TrackerConfiguration {
@@ -53,10 +63,17 @@ struct TrackerRuntime {
     static let legacyOriginalHash = "2c44d854ef24515827f2696e312aaf4b083270e1204d12009d284d42dd7aa7d1"
     static let legacyPreviewHash = "d7787b4fe9d67685e87af3f9f2008d8086fd4359a9f37186d1c0913ab7d2096e"
 
-    private static let previousOriginalHash = "bd55e0b2004fc9fa606ecde89da3c45704bf304490cc6b777bee7541ad1fa32f"
-    private let originalHash = "26c970227a8719e8ec1122b9a4f02cdb1476937ca3a8e9935302accc960dfe6c"
-    private static let previousPreviewHash = "0122d34f11fa0194c07fa1a5a1eda8cd8af1f885eac91b01151b7384fe7836fa"
-    private let previewHash = "58e4f0bbfe295dc5d4275ccc9141e5d518b0a82f1c04b002a888bd71ceb07582"
+    // Earlier bundled builds, newest first. Installed copies are upgraded to the current build.
+    private static let previousOriginalHashes = [
+        "26c970227a8719e8ec1122b9a4f02cdb1476937ca3a8e9935302accc960dfe6c",
+        "bd55e0b2004fc9fa606ecde89da3c45704bf304490cc6b777bee7541ad1fa32f",
+    ]
+    private let originalHash = "95e2e1be1aedda405bb331a171facfff70d7a9391461478e297ad88610ef791d"
+    private static let previousPreviewHashes = [
+        "58e4f0bbfe295dc5d4275ccc9141e5d518b0a82f1c04b002a888bd71ceb07582",
+        "0122d34f11fa0194c07fa1a5a1eda8cd8af1f885eac91b01151b7384fe7836fa",
+    ]
+    private let previewHash = "768ebb5d435c04338393bb7b38241de8668345e59ac4af8398b9025290e2935c"
 
     static func isLegacy(_ data: Data) -> Bool {
         let current = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -74,14 +91,14 @@ struct TrackerRuntime {
     func upgradeDiagnosticsIfNeeded() throws {
         guard let data = try? Data(contentsOf: target) else { return }
         let current = hash(data)
-        if current == Self.previousOriginalHash || current == Self.previousPreviewHash {
-            try select(preview: current == Self.previousPreviewHash)
+        if Self.previousOriginalHashes.contains(current) || Self.previousPreviewHashes.contains(current) {
+            try select(preview: Self.previousPreviewHashes.contains(current))
         }
     }
 
     func isPreview() -> Bool {
         guard let data = try? Data(contentsOf: target) else { return false }
-        return [previewHash, Self.previousPreviewHash, Self.legacyPreviewHash].contains(hash(data))
+        return ([previewHash, Self.legacyPreviewHash] + Self.previousPreviewHashes).contains(hash(data))
     }
 
     func select(preview: Bool) throws {
@@ -89,8 +106,8 @@ struct TrackerRuntime {
             throw SetupIssue(message: "The game runtime path resolves through a symbolic link.")
         }
         let current = hash(try Data(contentsOf: target))
-        guard [originalHash, previewHash, Self.previousOriginalHash, Self.previousPreviewHash,
-               Self.legacyOriginalHash, Self.legacyPreviewHash].contains(current) else {
+        guard ([originalHash, previewHash, Self.legacyOriginalHash, Self.legacyPreviewHash] +
+               Self.previousOriginalHashes + Self.previousPreviewHashes).contains(current) else {
             throw SetupIssue(message: "The installed game runtime differs from both known versions. Check the compatibility setup.")
         }
         let expected = preview ? previewHash : originalHash

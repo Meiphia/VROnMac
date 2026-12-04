@@ -48,6 +48,7 @@ bool BridgeClient::EnsureConnected(const char* appName)
 			std::lock_guard<std::mutex> lock(mailMutex_);
 			pending_.clear();
 			hasPending_ = false;
+			haptics_.clear();
 		}
 	if (trackerSocket_ != INVALID_SOCKET) { closesocket(trackerSocket_); trackerSocket_=INVALID_SOCKET; }
 	trackers_.Clear();
@@ -256,6 +257,7 @@ void BridgeClient::RecvLoop()
 				if (historyCount_ < kHistory)
 					historyCount_++;
 				ticks++;
+				lastTickNs_.store(NowNs(), std::memory_order_relaxed);
 				if (ticks == 1)
 					VLOG("First TICK received (frame %lld)", (long long)tick_.frameId);
 			}
@@ -279,27 +281,63 @@ void BridgeClient::SendLoop()
 	std::vector<uint8_t> local;
 	auto lastReport = std::chrono::steady_clock::now();
 	while (true) {
+		VrcmHaptic haptic{};
+		bool haveHaptic = false;
 		{
 			std::unique_lock<std::mutex> lock(mailMutex_);
-			mailCv_.wait(lock, [&] { return hasPending_ || stop_ || !connected_; });
+			mailCv_.wait(lock, [&] { return hasPending_ || !haptics_.empty() || stop_ || !connected_; });
 			if (stop_ || !connected_)
 				break;
-			local.swap(pending_);
-			hasPending_ = false;
+			if (!haptics_.empty()) {
+				haptic = haptics_.front();
+				haptics_.pop_front();
+				haveHaptic = true;
+			} else {
+				local.swap(pending_);
+				hasPending_ = false;
+			}
 		}
+		if (haveHaptic) {
+			if (!SendRaw(VRCM_MSG_HAPTIC, &haptic, sizeof(haptic))) {
+				VLOG("Bridge connection lost (send haptic)");
+				connected_ = false;
+				break;
+			}
+			continue;
+		}
+		const int64_t t0 = NowNs();
 		if (!SendRaw(VRCM_MSG_FRAME, local.data(), (uint32_t)local.size())) {
 			VLOG("Bridge connection lost (send)");
 			connected_ = false;
 			break;
 		}
+		const uint64_t dt = (uint64_t)(NowNs() - t0);
+		sendNsTotal_ += dt;
+		uint64_t cur = sendNsMax_.load(std::memory_order_relaxed);
+		while (dt > cur && !sendNsMax_.compare_exchange_weak(cur, dt)) {}
 		framesSent_++;
+		windowSent_++;
 		auto now = std::chrono::steady_clock::now();
-		if (now - lastReport > std::chrono::seconds(10)) {
+		if (now - lastReport > std::chrono::seconds(60)) {
 			lastReport = now;
 			VLOG("Frames sent: %llu, dropped (bridge/socket too slow): %llu",
 			    (unsigned long long)framesSent_.load(), (unsigned long long)framesDropped_.load());
 		}
 	}
+	// Wake any waiter so a dead connection is noticed promptly.
+	tickCv_.notify_all();
+}
+
+void BridgeClient::FormatStats(char* buf, size_t cap)
+{
+	const uint64_t sent = windowSent_.exchange(0);
+	const uint64_t dropped = windowDropped_.exchange(0);
+	const uint64_t maxNs = sendNsMax_.exchange(0);
+	const uint64_t totalNs = sendNsTotal_.exchange(0);
+	const uint64_t hapticDrops = hapticsDropped_.exchange(0);
+	snprintf(buf, cap, ", bridge send avg %.2f / max %.2f ms, sent %llu, replaced %llu%s%s",
+	    sent ? totalNs / 1e6 / sent : 0.0, maxNs / 1e6, (unsigned long long)sent, (unsigned long long)dropped,
+	    connected_.load() ? "" : ", DISCONNECTED", hapticDrops ? ", haptics dropped" : "");
 }
 
 std::vector<uint8_t>& BridgeClient::BeginFrame(size_t bytes)
@@ -312,8 +350,10 @@ void BridgeClient::CommitFrame()
 {
 	{
 		std::lock_guard<std::mutex> lock(mailMutex_);
-		if (hasPending_)
+		if (hasPending_) {
 			framesDropped_++;
+			windowDropped_++;
+		}
 		pending_.swap(writing_);
 		hasPending_ = true;
 	}
@@ -360,8 +400,17 @@ bool BridgeClient::WaitTick(int64_t afterFrameId, int timeoutMs, VrcmTick& out)
 
 void BridgeClient::SendHaptic(const VrcmHaptic& h)
 {
-	if (connected_)
-		SendRaw(VRCM_MSG_HAPTIC, &h, sizeof(h));
+	if (!connected_)
+		return;
+	{
+		std::lock_guard<std::mutex> lock(mailMutex_);
+		if (haptics_.size() >= 16) {
+			haptics_.pop_front();
+			hapticsDropped_++;
+		}
+		haptics_.push_back(h);
+	}
+	mailCv_.notify_one();
 }
 
 void BridgeClient::SendSessionState(bool running)

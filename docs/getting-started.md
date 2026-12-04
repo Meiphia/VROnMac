@@ -32,6 +32,8 @@ Exit VRChat before stopping the headset connection. Setup includes runtime resto
 
 ## Diagnostics
 
+If the game freezes (picture and sound stop), leave it open for about 15 seconds. The launcher notices that frames stopped, samples the game, render server, wineserver and bridge, and saves logs to a `Freeze-<time>` folder under **Open Session Logs**. The status line says when the capture is saved; then force-quit the game. The game runtime also writes a stall report to `vrconmac_watchdog.log` in the game prefix's `drive_c/vrconmac` folder.
+
 Use **Session → Export Launch Diagnostics** before relaunching after a failure. Include the approximate local time and describe whether the game froze, exited, or only lost headset video. Review reports for account names, device identifiers, and other personal information before uploading them.
 
 The launcher also exposes read-only checks.

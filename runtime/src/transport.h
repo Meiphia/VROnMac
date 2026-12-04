@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -35,10 +36,20 @@ public:
 	std::vector<uint8_t>& BeginFrame(size_t bytes);
 	void CommitFrame();
 
+	// Queued for the sender thread; never blocks the calling (game) thread.
 	void SendHaptic(const VrcmHaptic& h);
 	void SendSessionState(bool running);
 
 	void Disconnect();
+
+	// Lock-free: milliseconds since the last TICK arrived (-1 if none yet).
+	int64_t TickAgeMs() const
+	{
+		int64_t t = lastTickNs_.load(std::memory_order_relaxed);
+		return t ? (NowNs() - t) / 1000000 : -1;
+	}
+	// Formats and resets per-window transport statistics.
+	void FormatStats(char* buf, size_t cap);
 
 private:
 	BridgeClient() = default;
@@ -74,7 +85,10 @@ private:
 	std::condition_variable mailCv_;
 	std::vector<uint8_t> writing_, pending_;
 	bool hasPending_ = false;
+	std::deque<VrcmHaptic> haptics_;
 	std::atomic<uint64_t> framesSent_{ 0 }, framesDropped_{ 0 };
+	std::atomic<int64_t> lastTickNs_{ 0 };
+	std::atomic<uint64_t> windowSent_{ 0 }, windowDropped_{ 0 }, sendNsMax_{ 0 }, sendNsTotal_{ 0 }, hapticsDropped_{ 0 };
 };
 
 } // namespace vrcm

@@ -61,7 +61,7 @@ public:
 		return 0;
 	}
 
-	bool BindImages(XrApi& xr, XrSwapchain sc, int eye, std::string& err) override
+	bool BindImages(XrApi& xr, XrSwapchain sc, int slot, std::string& err) override
 	{
 		uint32_t n = 0;
 		xr.xrEnumerateSwapchainImages(sc, 0, &n, nullptr);
@@ -71,9 +71,11 @@ public:
 			err = "xrEnumerateSwapchainImages failed";
 			return false;
 		}
-		textures_[eye] = [NSMutableArray arrayWithCapacity:n];
+		if (slot < 0 || slot > 3)
+			return false;
+		textures_[slot] = [NSMutableArray arrayWithCapacity:n];
 		for (auto& im : imgs)
-			[textures_[eye] addObject:(__bridge id<MTLTexture>)im.texture];
+			[textures_[slot] addObject:(__bridge id<MTLTexture>)im.texture];
 		return true;
 	}
 
@@ -122,13 +124,25 @@ public:
 		return cb.status == MTLCommandBufferStatusCompleted;
 	}
 
-	void ReleaseImages(int eye) override { textures_[eye] = nil; }
+	void ReleaseImages(int slot) override
+	{
+		if (slot >= 0 && slot < 4)
+			textures_[slot] = nil;
+	}
+	void* Device() const override { return (__bridge void*)device_; }
+	void* Queue() const override { return (__bridge void*)queue_; }
+	void* Texture(int slot, uint32_t index) const override
+	{
+		if (slot < 0 || slot > 3 || !textures_[slot] || index >= textures_[slot].count)
+			return nullptr;
+		return (__bridge void*)textures_[slot][index];
+	}
 
 private:
 	id<MTLDevice> device_ = nil;
 	id<MTLCommandQueue> queue_ = nil;
 	XrGraphicsBindingMetalKHR binding_{ XR_TYPE_GRAPHICS_BINDING_METAL_KHR };
-	NSMutableArray<id<MTLTexture>>* textures_[2] = { nil, nil };
+	NSMutableArray<id<MTLTexture>>* textures_[4] = { nil, nil, nil, nil };
 	id<MTLBuffer> staging_[2] = { nil, nil };
 };
 

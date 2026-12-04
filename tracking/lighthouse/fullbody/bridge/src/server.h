@@ -54,7 +54,8 @@ public:
 private:
 	void AcceptLoop();
 	void ClientLoop(int fd);
-	bool SendMsg(uint16_t type, const void* p, uint32_t size);
+	bool SendMsg(uint16_t type, const void* p, uint32_t size, bool droppable = false);
+	uint64_t droppedTicks_ = 0;
 
 	int port_;
 	int calibrationHand_ = -1;

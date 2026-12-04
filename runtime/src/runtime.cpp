@@ -32,7 +32,40 @@ using namespace vrcm;
 // ============================================================================================
 
 static std::recursive_mutex g_lock;
-#define LOCK() std::lock_guard<std::recursive_mutex> _guard(g_lock)
+static RuntimeLockState g_lockState;
+
+// Recursive runtime lock that records its owner and waiters for the frame watchdog.
+class RuntimeLockGuard {
+public:
+	explicit RuntimeLockGuard(const char* where)
+	{
+		if (!g_lock.try_lock()) {
+			const int64_t t0 = NowNs();
+			g_lockState.waiter.store(GetCurrentThreadId(), std::memory_order_relaxed);
+			g_lockState.waiterWhere.store(where, std::memory_order_relaxed);
+			g_lockState.waiters.fetch_add(1);
+			g_lock.lock();
+			g_lockState.waiters.fetch_sub(1);
+			AtomicMax(g_lockState.waitNsMax, (uint64_t)(NowNs() - t0));
+		}
+		if (g_lockState.depth++ == 0) {
+			g_lockState.where.store(where, std::memory_order_relaxed);
+			g_lockState.sinceMs.store(GetTickCount64(), std::memory_order_relaxed);
+			g_lockState.owner.store(GetCurrentThreadId(), std::memory_order_release);
+		}
+	}
+	~RuntimeLockGuard()
+	{
+		if (--g_lockState.depth == 0) {
+			g_lockState.owner.store(0, std::memory_order_release);
+			g_lockState.where.store(nullptr, std::memory_order_relaxed);
+		}
+		g_lock.unlock();
+	}
+	RuntimeLockGuard(const RuntimeLockGuard&) = delete;
+	RuntimeLockGuard& operator=(const RuntimeLockGuard&) = delete;
+};
+#define LOCK() RuntimeLockGuard _guard(__func__)
 
 static const XrSystemId kSystemId = 0x56524D;
 
@@ -328,7 +361,7 @@ struct Session {
 	XrTime synthTime = 0;
 	int64_t frameBegun = 0;
 	uint64_t framesEnded = 0;
-	FrameDiagnostics diagnostics;
+	FrameDiagnostics& diagnostics = FrameDiagnostics::Shared();
 	PendingFrame pending;
 
 	// LOCAL space origin within STAGE (set from the first head pose we see)
@@ -889,6 +922,7 @@ static void DestroySwapchainInternal(Swapchain* sc);
 
 static void DestroySessionInternal(Session* s)
 {
+	s->diagnostics.Stop();
 	for (Swapchain* sc : std::set<Swapchain*>(s->swapchains))
 		DestroySwapchainInternal(sc);
 	for (Space* sp : s->spaces)
@@ -928,7 +962,10 @@ static XrResult XRAPI_CALL rt_xrBeginSession(XrSession session, const XrSessionB
 		return XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
 	s->running = true;
 	s->framesEnded = 0;
-	s->diagnostics.Start();
+	s->diagnostics.lockState = &g_lockState;
+	s->diagnostics.tickAgeMs = [] { return BridgeClient::Get().TickAgeMs(); };
+	s->diagnostics.heartbeatExtra = [](char* buf, size_t cap) { BridgeClient::Get().FormatStats(buf, cap); };
+	s->diagnostics.Start(GetConfig().dllDir.c_str());
 	s->pending.valid = false;
 	BridgeClient::Get().SendSessionState(true);
 	VLOG("xrBeginSession");
@@ -1216,6 +1253,7 @@ static XrResult XRAPI_CALL rt_xrWaitFrame(XrSession session, const XrFrameWaitIn
 		s = AsSession(session);
 		if (!s)
 			return XR_ERROR_HANDLE_INVALID;
+		s->diagnostics.RegisterThread(FrameDiagnostics::Role::Wait);
 		if (!s->running)
 			return XR_ERROR_SESSION_NOT_RUNNING;
 		if (!frameState)
@@ -1227,6 +1265,10 @@ static XrResult XRAPI_CALL rt_xrWaitFrame(XrSession session, const XrFrameWaitIn
 	// Pace off the bridge's frame clock; don't hold the runtime lock while waiting.
 	VrcmTick t{};
 	bool got = bc.IsConnected() && bc.WaitTick(after, 100, t);
+	// Without a bridge there is nothing to wait on; pace the free-running clock instead of
+	// returning immediately and letting the game spin at full speed.
+	if (!got && !bc.IsConnected())
+		Sleep(13);
 
 	LOCK();
 	if (!AsSession(session))
@@ -1280,12 +1322,99 @@ static XrResult XRAPI_CALL rt_xrBeginFrame(XrSession session, const XrFrameBegin
 	return r;
 }
 
+// Staging readback policy. Maps are tried with DO_NOT_WAIT so a slow or stuck GPU drops frames
+// instead of blocking the game's render thread (and the runtime lock) indefinitely. After a few
+// consecutive "still drawing" answers one blocking map is allowed, so a merely slow GPU still
+// streams. If DO_NOT_WAIT is unsupported, or keeps reporting copies that a blocking map then
+// finishes instantly, the runtime falls back to blocking maps for the rest of the process.
+static bool g_mapNoWait = true;
+static int g_mapSkips = 0;
+static int g_mapSuspicious = 0;
+static const int kMaxMapSkips = 4;
+
+static HRESULT MapStaging(Session* s, ID3D11Texture2D* st, D3D11_MAPPED_SUBRESOURCE& m, bool& stillDrawing)
+{
+	stillDrawing = false;
+	HRESULT hr;
+	// frame_latency=0 maps the copy issued this frame, which is never finished yet: keep blocking there.
+	if (g_mapNoWait && GetConfig().frameLatency != 0 && g_mapSkips < kMaxMapSkips) {
+		hr = s->ctx->Map(st, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+		if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+			stillDrawing = true;
+			return hr;
+		}
+		if (SUCCEEDED(hr))
+			return hr;
+		VLOG("Map(staging, DO_NOT_WAIT) failed 0x%08lx; using blocking maps", hr);
+		g_mapNoWait = false;
+	}
+	const int64_t t0 = NowNs();
+	hr = s->ctx->Map(st, 0, D3D11_MAP_READ, 0, &m);
+	const int64_t dt = NowNs() - t0;
+	s->diagnostics.blockingMaps++;
+	if (g_mapNoWait && g_mapSkips >= kMaxMapSkips) {
+		if (dt < 1000000) {
+			if (++g_mapSuspicious >= 3) {
+				VLOG("Map(DO_NOT_WAIT) keeps reporting unfinished copies that are already done; using blocking maps");
+				g_mapNoWait = false;
+			}
+		} else {
+			g_mapSuspicious = 0;
+		}
+	}
+	return hr;
+}
+
 // Map the staging copies referenced by `pf` and ship them to the bridge.
 static void ShipFrame(Session* s, const PendingFrame& pf)
 {
 	BridgeClient& bc = BridgeClient::Get();
 	if (!bc.IsConnected())
 		return;
+
+	// Map every eye first; if the GPU hasn't finished a copy, skip this frame without blocking.
+	D3D11_MAPPED_SUBRESOURCE mapped[2]{};
+	bool mappedOk[2] = { false, false };
+	{
+		FrameDiagnostics::Operation operation(s->diagnostics, FrameDiagnostics::Stage::Map);
+		const int64_t t0 = NowNs();
+		for (int i = 0; i < pf.eyeCount; i++) {
+			ID3D11Texture2D* st = pf.eyes[i].sc->Staging(pf.eyes[i].stagingSlot, pf.eyes[i].slice);
+			bool duplicate = false;
+			for (int j = 0; j < i; j++)
+				if (mappedOk[j] && pf.eyes[j].sc->Staging(pf.eyes[j].stagingSlot, pf.eyes[j].slice) == st) {
+					mapped[i] = mapped[j];
+					duplicate = true;
+				}
+			if (duplicate) {
+				mappedOk[i] = true;
+				continue;
+			}
+			bool stillDrawing = false;
+			HRESULT hr = MapStaging(s, st, mapped[i], stillDrawing);
+			if (stillDrawing) {
+				for (int j = 0; j < i; j++) {
+					bool shared = false;
+					for (int k = 0; k < j; k++)
+						shared |= mappedOk[k] && pf.eyes[k].sc->Staging(pf.eyes[k].stagingSlot, pf.eyes[k].slice) ==
+						    pf.eyes[j].sc->Staging(pf.eyes[j].stagingSlot, pf.eyes[j].slice);
+					if (mappedOk[j] && !shared)
+						s->ctx->Unmap(pf.eyes[j].sc->Staging(pf.eyes[j].stagingSlot, pf.eyes[j].slice), 0);
+				}
+				g_mapSkips++;
+				s->diagnostics.stillDrawing++;
+				return;
+			}
+			mappedOk[i] = SUCCEEDED(hr);
+			if (!mappedOk[i]) {
+				static int warned = 0;
+				if (warned++ < 5)
+					VLOG("Map(staging) failed 0x%08lx", hr);
+			}
+		}
+		g_mapSkips = 0;
+		AtomicMax(s->diagnostics.mapNsMax, (uint64_t)(NowNs() - t0));
+	}
 
 	size_t total = sizeof(VrcmFrame);
 	for (int i = 0; i < pf.eyeCount; i++)
@@ -1302,6 +1431,7 @@ static void ShipFrame(Session* s, const PendingFrame& pf)
 	memcpy(buf.data(), &fh, sizeof(fh));
 	size_t off = sizeof(fh);
 
+	const int64_t convertStart = NowNs();
 	for (int i = 0; i < pf.eyeCount; i++) {
 		const PendingEye& e = pf.eyes[i];
 		uint32_t w = (uint32_t)e.rect.extent.width, h = (uint32_t)e.rect.extent.height;
@@ -1315,26 +1445,15 @@ static void ShipFrame(Session* s, const PendingFrame& pf)
 		memcpy(buf.data() + off, &eh, sizeof(eh));
 		off += sizeof(eh);
 
-		ID3D11Texture2D* st = e.sc->Staging(e.stagingSlot, e.slice);
-		D3D11_MAPPED_SUBRESOURCE m{};
-		HRESULT hr;
-		{
-			FrameDiagnostics::Operation operation(s->diagnostics, FrameDiagnostics::Stage::Map);
-			hr = s->ctx->Map(st, 0, D3D11_MAP_READ, 0, &m);
-		}
-		if (SUCCEEDED(hr)) {
-			uint8_t* px = buf.data() + off;
-			ConvertToRGBA8sRGB(e.sc->format, (const uint8_t*)m.pData, m.RowPitch, (uint32_t)e.rect.offset.x,
+		uint8_t* px = buf.data() + off;
+		if (mappedOk[i]) {
+			FrameDiagnostics::Operation operation(s->diagnostics, FrameDiagnostics::Stage::Convert);
+			// The bridge submits an opaque projection layer (no alpha blend flags) and the stream is
+			// video, so alpha is ignored downstream: no per-pixel alpha pass on the render thread.
+			ConvertToRGBA8sRGB(e.sc->format, (const uint8_t*)mapped[i].pData, mapped[i].RowPitch, (uint32_t)e.rect.offset.x,
 			    (uint32_t)e.rect.offset.y, w, h, px);
-		{
-			FrameDiagnostics::Operation operation(s->diagnostics, FrameDiagnostics::Stage::Unmap);
-			s->ctx->Unmap(st, 0);
-		}
-			// Projection layers are opaque unless the app asks otherwise; apps often leave alpha at 0.
-			for (size_t p = 3, n = (size_t)w * h * 4; p < n; p += 4)
-				px[p] = 255;
 			// Diagnostics: how bright are the first frames? (tells "game renders black" from "pipe broken")
-			if (s->framesEnded < 3 || s->framesEnded % 720 == 0) {
+			if (s->framesEnded < 3 || s->framesEnded % 7200 == 0) {
 				uint64_t sum[3] = { 0, 0, 0 }, nonzero = 0, samples = 0;
 				for (uint32_t y = 0; y < h; y += 16)
 					for (uint32_t x = 0; x < w; x += 16) {
@@ -1347,21 +1466,33 @@ static void ShipFrame(Session* s, const PendingFrame& pf)
 				    (double)sum[0] / samples, (double)sum[1] / samples, (double)sum[2] / samples, 100.0 * nonzero / samples);
 			}
 		} else {
-			memset(buf.data() + off, 0, (size_t)w * h * 4);
-			static int warned = 0;
-			if (warned++ < 5)
-				VLOG("Map(staging) failed 0x%08lx", hr);
+			memset(px, 0, (size_t)w * h * 4);
 		}
 		off += (size_t)w * h * 4;
 	}
+	AtomicMax(s->diagnostics.convertNsMax, (uint64_t)(NowNs() - convertStart));
+	{
+		FrameDiagnostics::Operation operation(s->diagnostics, FrameDiagnostics::Stage::Unmap);
+		for (int i = 0; i < pf.eyeCount; i++) {
+			bool shared = false;
+			for (int j = 0; j < i; j++)
+				shared |= mappedOk[j] && pf.eyes[j].sc->Staging(pf.eyes[j].stagingSlot, pf.eyes[j].slice) ==
+				    pf.eyes[i].sc->Staging(pf.eyes[i].stagingSlot, pf.eyes[i].slice);
+			if (mappedOk[i] && !shared)
+				s->ctx->Unmap(pf.eyes[i].sc->Staging(pf.eyes[i].stagingSlot, pf.eyes[i].slice), 0);
+		}
+	}
 	FrameDiagnostics::Operation operation(s->diagnostics, FrameDiagnostics::Stage::CommitFrame);
 	bc.CommitFrame();
+	s->diagnostics.shipped++;
 }
 
 static XrResult XRAPI_CALL rt_xrEndFrame(XrSession session, const XrFrameEndInfo* info)
 {
+	const int64_t endFrameStart = NowNs();
 	LOCK();
 	GET_SESSION(s, session);
+	s->diagnostics.RegisterThread(FrameDiagnostics::Role::Render);
 	if (!s->running)
 		return XR_ERROR_SESSION_NOT_RUNNING;
 	if (!info)
@@ -1424,6 +1555,12 @@ static XrResult XRAPI_CALL rt_xrEndFrame(XrSession session, const XrFrameEndInfo
 
 	s->framesEnded++;
 	s->diagnostics.FrameCompleted();
+	{
+		const uint64_t dt = (uint64_t)(NowNs() - endFrameStart);
+		s->diagnostics.endFrames++;
+		s->diagnostics.endFrameNsTotal += dt;
+		AtomicMax(s->diagnostics.endFrameNsMax, dt);
+	}
 	if (s->framesEnded == 1) {
 		SetSessionState(s, XR_SESSION_STATE_SYNCHRONIZED);
 		SetSessionState(s, XR_SESSION_STATE_VISIBLE);
@@ -1713,6 +1850,7 @@ static XrResult XRAPI_CALL rt_xrSyncActions(XrSession session, const XrActionsSy
 {
 	LOCK();
 	GET_SESSION(s, session);
+	s->diagnostics.RegisterThread(FrameDiagnostics::Role::Input);
 	if (!info)
 		return XR_ERROR_VALIDATION_FAILURE;
 	if (!s->attached)

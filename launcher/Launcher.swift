@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import ApplicationServices
 import SwiftUI
 import AppKit
 import Darwin
@@ -14,14 +15,28 @@ import IOKit.hid
         inputMonitoringAllowed = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
     }
 
+    // macOS only shows these prompts while it has no decision on record for the app. When a request
+    // returns without prompting (an earlier denial, or an entry left by an older build), open the
+    // matching Privacy pane so the switch can be turned on there instead.
     func requestScreenCapture() {
-        _ = CGRequestScreenCaptureAccess()
+        let before = Date()
+        if !CGRequestScreenCaptureAccess() && Date().timeIntervalSince(before) < 0.5 {
+            openPrivacyPane("ScreenCapture")
+        }
         refreshPermissions()
     }
 
     func requestInputMonitoring() {
-        _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeDenied || !IOHIDRequestAccess(kIOHIDRequestTypeListenEvent) {
+            openPrivacyPane("ListenEvent")
+        }
         refreshPermissions()
+    }
+
+    private func openPrivacyPane(_ pane: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(pane)") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @Published var checks: [SetupCheck] = []
@@ -38,6 +53,8 @@ import IOKit.hid
     @Published var message = "Checking this Mac…"
     @Published var trackerStatus: TrackerStatus?
     @Published private(set) var discoveredTrackers: Set<String> = []
+    /// Last known model (2.0 / 3.0) per serial, kept after the tracker service stops.
+    @Published private(set) var trackerModels: [String: String] = [:]
     @Published var sessionDirectory: URL?
     @Published var needsRestore = false
     @Published var video = VideoSettings(text: "")
@@ -71,6 +88,11 @@ import IOKit.hid
     private var face: NSRunningApplication?
     private var faceOwned = false
     private var monitor: Task<Void, Never>?
+    private var freezeWatch: Process?
+    private var announcedFreeze = ""
+    private var trackerArguments: [String] = []
+    private var trackerLogDirectory: URL?
+    private var trackerRestarts = 0
     private var sessionLock: Int32 = -1
     private var graphicsConfig: URL {
         environment.home.appendingPathComponent("Library/Application Support/OXRSys/oxrsys-runtime.toml")
@@ -210,6 +232,10 @@ import IOKit.hid
 
     func saveVideo() {
         guard !running && !busy else { return }
+        if writeVideoConfig() { message = "Saved OXRSys video settings for the next connection." }
+    }
+
+    @discardableResult private func writeVideoConfig() -> Bool {
         do {
             let current = FileManager.default.fileExists(atPath: graphicsConfig.path)
                 ? try String(contentsOf: graphicsConfig, encoding: .utf8) : ""
@@ -217,8 +243,30 @@ import IOKit.hid
             try FileManager.default.createDirectory(at: graphicsConfig.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
             try updated.write(to: graphicsConfig, atomically: true, encoding: .utf8)
-            message = "Saved OXRSys video settings for the next connection."
-        } catch { message = error.localizedDescription }
+            return true
+        } catch { message = error.localizedDescription; return false }
+    }
+
+    /// Applies stream and render settings during a session: saves them, then restarts only the bridge.
+    /// The game's runtime and the Quest client both reconnect on their own after a few seconds.
+    func applyVideoLive(renderScale: Double, source: String) async {
+        guard running && !busy, let directory = sessionDirectory else { return }
+        guard writeVideoConfig() else { return }
+        busy = true
+        defer { busy = false }
+        message = "Applying\u{2026} the headset view drops for a few seconds."
+        await terminate(bridge)
+        bridge = nil
+        do {
+            try await Task.sleep(for: .milliseconds(300))
+            try checkPort(47811, tcp: true)
+            try checkPort(47900, tcp: false)
+            let stamp = Int(Date().timeIntervalSince1970)
+            try await startBridge(in: directory, renderScale: renderScale, source: source, logName: "bridge-\(stamp).log")
+            message = "Applied. The headset reconnects in a few seconds; the game keeps running."
+        } catch {
+            message = error.localizedDescription + " Use Reconnect Headset to try again."
+        }
     }
 
     private func lockSession() throws {
@@ -262,12 +310,18 @@ import IOKit.hid
 
     private func startBridge(in directory: URL, renderScale: Double, source: String, logName: String) async throws {
         let log = directory.appendingPathComponent(logName)
+        let overlay = UserDefaults.standard.object(forKey: "overlayEnabled") as? Bool ?? true
         let process = try launch("bridge/vrconmac-bridge",
             arguments: ["--backend", "openxr", "--render-scale", String(renderScale), "--test-pattern",
-                        "--runtime-json", payload.appendingPathComponent("runtime/oxrsys-runtime.json").path],
+                        "--runtime-json", payload.appendingPathComponent("runtime/oxrsys-runtime.json").path]
+                + (overlay ? [] : ["--no-overlay"]),
             log: log, variables: ["VRCONMAC_CALIBRATION_HEAD_FEED": "1", "VRONMAC_CALIBRATION_SOURCE": source,
                                    "VRONMAC_CALIBRATION_SOURCE_FILE": directory.appendingPathComponent("calibration-source").path,
-                                   "VRCONMAC_LISTEN_ANY": "0"])
+                                   "VRCONMAC_LISTEN_ANY": "0",
+                                   // VR overlay: tracker/freeze status, headset battery over adb
+                                   "VRONMAC_SESSION_DIR": directory.path,
+                                   "VRONMAC_ADB": payload.appendingPathComponent("platform-tools/adb").path,
+                                   "VRONMAC_ADB_SERIAL": selectedSerial])
         bridge = process
         for _ in 0..<100 {
             if !process.isRunning || tail(log).contains("[bridge] listening on") { break }
@@ -301,7 +355,7 @@ import IOKit.hid
                     "net.vrconmac.quest/com.oculus.NativeActivity"], timeout: 8) else { return false }
                 return result.code == 0 && !result.output.contains("Error:")
             }.value
-            await audio.stop()
+            _ = await bounded(4) { await self.audio.stop() }
             await enableSessionAudio()
             message = reopened ? "Quest client restarted. Wait for the game view to return."
                 : "Bridge is ready. Quit and reopen VRonMac in the headset to reconnect to the running game."
@@ -333,6 +387,9 @@ import IOKit.hid
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             sessionDirectory = directory
             try await startBridge(in: directory, renderScale: renderScale, source: source, logName: "bridge.log")
+            announcedFreeze = ""
+            freezeWatch = try? launch("tools/freeze-watch.sh", arguments: [directory.path, environment.prefix.path],
+                                      log: directory.appendingPathComponent("freeze-watch.log"))
             running = true
             if let device = try? SetupCore.selectedDevice(devices, serial: selectedSerial.isEmpty ? nil : selectedSerial) {
                 _ = try? await Task.detached {
@@ -345,6 +402,8 @@ import IOKit.hid
             await enableSessionAudio()
             startMonitoring()
         } catch {
+            await terminate(freezeWatch)
+            freezeWatch = nil
             await terminate(bridge)
             bridge = nil
             running = false
@@ -361,7 +420,10 @@ import IOKit.hid
     }
 
     private func enableSessionAudio() async {
-        if !audio.running { await audio.start() }
+        if !audio.running, !(await bounded(10, { await self.audio.start() })) {
+            message = "Mac audio capture did not start. Check Screen & System Audio Recording, then use Start Audio."
+            return
+        }
         if audio.running && audio.engine == nil { audio.enableMic() }
         if !audio.running || audio.engine == nil { message = audio.message }
     }
@@ -373,6 +435,7 @@ import IOKit.hid
         do {
             let payload = payload
             try await Task.detached { try Self.verify(payload) }.value
+            environment.linkFaceTrackingOSCFolder()
             let url = payload.appendingPathComponent("VRCFaceTracking.app")
             let identifier = Bundle(url: url)?.bundleIdentifier
             let existing = identifier.map { NSRunningApplication.runningApplications(withBundleIdentifier: $0) } ?? []
@@ -426,9 +489,13 @@ import IOKit.hid
             try (manual ? source : "headset").write(to: directory.appendingPathComponent("calibration-source"),
                                                     atomically: true, encoding: .utf8)
             try? await Task.sleep(for: .milliseconds(150))
-            tracker = try launch("tracker/service", arguments: [trackerDirectory.path, config.reference,
-                config.manual ? "manual" : "continuous"] + config.bodies,
+            let serviceArguments = [trackerDirectory.path, config.reference,
+                                    config.manual ? "manual" : "continuous"] + config.bodies
+            tracker = try launch("tracker/service", arguments: serviceArguments,
                 log: trackerDirectory.appendingPathComponent("trackers.log"))
+            trackerArguments = serviceArguments
+            trackerLogDirectory = trackerDirectory
+            trackerRestarts = 0
             trackerStateDirectory = trackerDirectory
             tracking = true
             message = manual ? "Hold the selected tracker and reference together, then press Calibrate."
@@ -525,11 +592,30 @@ import IOKit.hid
                    let data = try? Data(contentsOf: directory.appendingPathComponent("status.json")) {
                     trackerStatus = try? JSONDecoder().decode(TrackerStatus.self, from: data)
                     discoveredTrackers.formUnion(trackerStatus?.discoveredSerials ?? [])
+                    for t in trackerStatus?.trackers ?? [] where !(t.model ?? "").isEmpty { trackerModels[t.serial] = t.model }
                 }
-                if tracking, tracker?.isRunning == false {
-                    tracking = false
-                    trackerStatus = nil
-                    message = "The tracker service exited. See the session logs."
+                if tracking, let service = tracker, !service.isRunning {
+                    let crashed = service.terminationReason == .uncaughtSignal || service.terminationStatus != 0
+                    if crashed, trackerRestarts < 3, !trackerArguments.isEmpty, let logs = trackerLogDirectory,
+                       let restarted = try? launch("tracker/service", arguments: trackerArguments,
+                           log: logs.appendingPathComponent("trackers-restart-\(trackerRestarts + 1).log")) {
+                        trackerRestarts += 1
+                        tracker = restarted
+                        message = "The tracker service crashed and was restarted (\(trackerRestarts)/3). Body tracking may take a moment to return."
+                    } else {
+                        tracking = false
+                        trackerStatus = nil
+                        message = "The tracker service exited. See the session logs."
+                    }
+                }
+                if running, let directory = sessionDirectory,
+                   let marker = try? String(contentsOf: directory.appendingPathComponent("freeze-detected"), encoding: .utf8),
+                   marker != announcedFreeze {
+                    announcedFreeze = marker
+                    let name = marker.components(separatedBy: .whitespacesAndNewlines).first ?? "Freeze"
+                    message = marker.contains("saved")
+                        ? "Freeze diagnostics saved to the session logs (\(name)). You can force-quit the game now."
+                        : "The game stopped sending frames. Saving freeze diagnostics; keep the game open about 15 seconds."
                 }
                 if face?.isTerminated == true {
                     face = nil
@@ -541,6 +627,23 @@ import IOKit.hid
                     message = "The bridge exited. Use Reconnect Headset to recover the current session."
                 }
                 try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
+    }
+
+    /// Runs `work`, but gives up waiting after `seconds` (ScreenCaptureKit calls can hang when the
+    /// app's capture permission is stale). Returns false on timeout; the work keeps running detached.
+    private func bounded(_ seconds: Double, _ work: @escaping @MainActor () async -> Void) async -> Bool {
+        final class Once: @unchecked Sendable { var done = false }
+        let once = Once()
+        return await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            Task { @MainActor in
+                await work()
+                if !once.done { once.done = true; c.resume(returning: true) }
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(seconds))
+                if !once.done { once.done = true; c.resume(returning: false) }
             }
         }
     }
@@ -562,6 +665,7 @@ import IOKit.hid
         defer { busy = false }
         do {
             try requireGameClosed()
+            trackerArguments = []
             await terminate(tracker)
             tracker = nil
             tracking = false
@@ -604,9 +708,15 @@ import IOKit.hid
         catch { message = error.localizedDescription; return false }
         monitor?.cancel()
         monitor = nil
-        await audio.stop()
+        // Stop the processes first: a stuck audio capture must never keep the headset connection up.
+        await terminate(freezeWatch)
+        freezeWatch = nil
+        trackerArguments = []
         await terminate(tracker)
         await terminate(bridge)
+        if !(await bounded(4, { await self.audio.stop() })) {
+            message = "Stopped. Mac audio capture did not respond; it will be reset when VRonMac quits."
+        }
         tracker = nil
         bridge = nil
         trackerStatus = nil
@@ -640,6 +750,8 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
 struct LauncherView: View {
     @ObservedObject var model: LauncherModel
     @AppStorage("renderScale") var scale = 0.85
+    @AppStorage("overlayEnabled") var overlayEnabled = true
+    @State private var clicksAllowed = AXIsProcessTrusted()
     @AppStorage("gameAppID") var appID = ""
     @AppStorage("mountedReference") var mounted = true
     @AppStorage("referenceSerial") var reference = ""
@@ -657,7 +769,7 @@ struct LauncherView: View {
                     Text("PCVR on Apple Silicon").foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text("Local Preview").font(.caption).padding(8).background(.orange.opacity(0.15), in: Capsule())
+                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "dev") + " preview").font(.caption).padding(8).background(.orange.opacity(0.15), in: Capsule())
             }
             Text(model.message).frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
@@ -760,15 +872,16 @@ struct LauncherView: View {
     private var setup: some View {
         Form {
             Section("PCVR setup") {
-                Text("Work through these steps in order. The virtual microphone is optional.")
+                Text("Work through these steps in order. The virtual microphone and the network recommendations at the end are optional.")
                     .font(.caption).foregroundStyle(.secondary)
                 ForEach(model.checks) { check in
                     LabeledContent {
                         HStack(spacing: 10) {
                             setupAction(check)
-                            Image(systemName: check.ready ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(check.ready ? Color.green : Color.secondary)
-                                .accessibilityLabel(check.ready ? "Ready" : "Pending")
+                            let warn = !check.ready && check.advisory == true
+                            Image(systemName: check.ready ? "checkmark.circle.fill" : warn ? "exclamationmark.triangle.fill" : "circle")
+                                .foregroundStyle(check.ready ? Color.green : warn ? Color.yellow : Color.secondary)
+                                .accessibilityLabel(check.ready ? "Ready" : warn ? "Recommended" : "Pending")
                         }
                     } label: {
                         VStack(alignment: .leading) {
@@ -896,7 +1009,28 @@ struct LauncherView: View {
                 Slider(value: $scale, in: 0.5...1.0, step: 0.05) {
                     Text("Render scale · \(Int((scale * 100).rounded()))%")
                 }
-                Text("Applies when the bridge starts.").font(.caption)
+                Text(model.running ? "Applies with Apply Now below." : "Applies when the bridge starts.").font(.caption)
+                if model.video.resolution > scale + 0.001 {
+                    Text("The stream resolution is above the render scale, so the encoder only upsamples. Set it to \(Int((scale * 100).rounded()))% or lower to save encoder time.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            }
+            Section("VR overlay") {
+                Toggle("Wrist widget and Mac windows in VR", isOn: $overlayEnabled)
+                Text("Turn the inside of your left wrist towards you to open it. Applies when the bridge starts.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Text(clicksAllowed ? "Clicking windows from VR is allowed." : "Clicking windows from VR needs Accessibility access.")
+                        .font(.caption).foregroundStyle(clicksAllowed ? Color.secondary : Color.orange)
+                    Spacer()
+                    if !clicksAllowed {
+                        Button("Allow…") {
+                            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                            clicksAllowed = AXIsProcessTrustedWithOptions(options)
+                        }
+                    }
+                }
+                .onAppear { clicksAllowed = AXIsProcessTrusted() }
             }
             Section("Headset stream · HEVC") {
                 Stepper("Bitrate · \(model.video.bitrate) Mbps", value: $model.video.bitrate, in: 1...200)
@@ -906,6 +1040,10 @@ struct LauncherView: View {
                 Picker("Foveated encoding", selection: $model.video.foveation) {
                     ForEach(["off", "light", "medium", "high"], id: \.self) { Text($0.capitalized) }
                 }
+                if model.video.foveation != "off" && model.video.resolution < 0.999 {
+                    Text("OXRSys may turn foveated encoding off at reduced stream resolutions. Check the bridge log for \u{201C}advertising normal video\u{201D}.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Picker("Adaptive bitrate", selection: $model.video.adaptation) {
                     Text("Off").tag("off")
                     Text("Bitrate only").tag("bitrate")
@@ -914,10 +1052,17 @@ struct LauncherView: View {
                 Picker("Encoder preset", selection: $model.video.preset) {
                     ForEach(["speed", "balanced", "quality"], id: \.self) { Text($0.capitalized) }
                 }
-                Button("Save OXRSys Video Settings") { model.saveVideo() }
-                Text("Saves to the shared OXRSys configuration. Reconnect to apply.").font(.caption)
+                if model.running {
+                    Button("Apply Now") {
+                        Task { await model.applyVideoLive(renderScale: scale, source: mounted ? "headset" : manualSource) }
+                    }.buttonStyle(.borderedProminent).disabled(model.busy)
+                    Text("Restarts the stream with these settings. The headset view drops for a few seconds and reconnects; the game keeps running.").font(.caption)
+                } else {
+                    Button("Save OXRSys Video Settings") { model.saveVideo() }.disabled(model.busy)
+                    Text("Saves to the shared OXRSys configuration. Applies when you start the headset connection.").font(.caption)
+                }
             }
-        }.formStyle(.grouped).disabled(model.running || model.busy)
+        }.formStyle(.grouped)
     }
 
     private var tracking: some View {
@@ -926,6 +1071,21 @@ struct LauncherView: View {
                 Button("Scan for Trackers") { Task { await model.scanTrackers() } }.disabled(model.tracking)
                 if model.tracking {
                     Text("New trackers appear as the running service picks up their poses.").font(.caption)
+                    if let live = model.trackerStatus?.trackers, !live.isEmpty {
+                        ForEach(live, id: \.serial) { t in
+                            HStack {
+                                Circle().fill(t.moving == true ? Color.green : Color.secondary.opacity(0.25))
+                                    .frame(width: 9, height: 9)
+                                Text("Tracker \(t.serial.dropFirst(4))").monospacedDigit()
+                                if let m = t.model, !m.isEmpty { Text("Vive \(m)").foregroundStyle(.secondary) }
+                                if t.reference == true { Text("alignment").font(.caption).foregroundStyle(.orange) }
+                                Spacer()
+                                if t.moving == true { Text("moving").font(.caption).foregroundStyle(.green) }
+                                if let b = t.battery, b >= 0 { Text("\(b)%").monospacedDigit().foregroundStyle(.secondary) }
+                            }
+                        }
+                        Text("Pick one up and shake it: its dot turns green. Use that serial below.").font(.caption)
+                    }
                 }
                 Text("Plug in the USB receivers and turn on your trackers. To identify one, scan with only that tracker powered on. Assignments are saved automatically.")
                     .font(.caption)
@@ -972,7 +1132,7 @@ struct LauncherView: View {
         return Picker(title, selection: selection) {
             Text(emptyLabel).tag("")
             ForEach(choices, id: \.self) { serial in
-                Text("Tracker \(serial.dropFirst(4))").tag(serial)
+                Text("Tracker \(serial.dropFirst(4))" + (model.trackerModels[serial].map { " · Vive \($0)" } ?? "")).tag(serial)
             }
         }
     }

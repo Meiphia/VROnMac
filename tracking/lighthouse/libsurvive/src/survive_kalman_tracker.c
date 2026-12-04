@@ -1640,7 +1640,15 @@ void survive_kalman_tracker_report_state(PoserData *pd, SurviveKalmanTracker *tr
 	FLT t = pd->timecode / (FLT)tracker->so->timebase_hz;
 
 	if (t < tracker->model.t) {
-		assert(tracker->model.t - t < 1);
+		// A corrupted or late USB report can carry a timecode far behind the filter. That used to
+		// assert and abort the whole tracker service; clamp and log instead (VRonMac).
+		if (tracker->model.t - t >= 1) {
+			static int warned = 0;
+			SurviveContext *ctx = tracker->so->ctx;
+			if (warned++ < 10)
+				SV_WARN("%s: report time %.3f s is %.3f s behind the filter; clamping",
+						survive_colorize(tracker->so->codename), t, tracker->model.t - t);
+		}
 		t = tracker->model.t;
 	}
 

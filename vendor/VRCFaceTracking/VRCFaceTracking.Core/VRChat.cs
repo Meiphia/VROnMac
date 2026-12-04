@@ -11,11 +11,18 @@ public static class VRChat
         if (OperatingSystem.IsMacOS())
         {
             var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            var users = Path.Combine(home, "Library/Application Support/com.zagrios.obelisk/Prefixes/steam-438100-windows-linux/prefix/drive_c/users");
-            if (Directory.Exists(users)) foreach (var user in Directory.GetDirectories(users))
+            // VRonMac's own prefix first (current Voile route), then the older Obelisk prefix.
+            foreach (var prefix in new[] {
+                         "Library/Application Support/VRonMac/Media/v1/home/prefix",
+                         "Library/Application Support/com.zagrios.obelisk/Prefixes/steam-438100-windows-linux/prefix" })
             {
-                var osc = Path.Combine(user, "AppData/LocalLow/VRChat/VRChat/OSC");
-                if (Directory.Exists(osc)) { VRCOSCDirectory = osc; return; }
+                var users = Path.Combine(home, prefix, "drive_c/users");
+                if (!Directory.Exists(users)) continue;
+                foreach (var user in Directory.GetDirectories(users))
+                {
+                    var osc = Path.Combine(user, "AppData/LocalLow/VRChat/VRChat/OSC");
+                    if (Directory.Exists(osc)) { VRCOSCDirectory = osc; return; }
+                }
             }
         }
         if (OperatingSystem.IsWindows())
